@@ -168,6 +168,8 @@ class RMSNorm(BasicOperation):
 
         # Check tensor dims
         weight = self.weight
+        if hasattr(weight, '_local_tensor'):  # unwrap DTensor for FSDP compatibility
+            weight = weight._local_tensor
         weight_dims = tuple(weight.size())
         input_dims = tuple(input_.size())
         if len(input_dims) < len(weight_dims) or input_dims[-len(weight_dims) :] != weight_dims:
@@ -180,7 +182,7 @@ class RMSNorm(BasicOperation):
         inner_dim = math.prod(weight_dims)
         dtype = maybe_autocast_dtype(default_dtype=weight.dtype)
         x = maybe_dequantize(input_.contiguous(), dtype).view((-1, inner_dim))
-        w = maybe_dequantize(self.weight, dtype).view((inner_dim,))
+        w = maybe_dequantize(weight, dtype).view((inner_dim,))
 
         # Compute RMSNorm
         sm_margin = self._sm_margins["forward" if ctx.requires_grad else "inference"]
@@ -216,13 +218,16 @@ class RMSNorm(BasicOperation):
         x, rstdevs = ctx.saved_tensors
 
         # Tensor dims
-        weight_dims = self.weight.size()
+        weight = self.weight
+        if hasattr(weight, '_local_tensor'):  # unwrap DTensor for FSDP compatibility
+            weight = weight._local_tensor
+        weight_dims = weight.size()
         inner_dim = math.prod(weight_dims)
 
         # Check input tensors
         dtype = ctx.dtype
         dy = maybe_dequantize(grad_output.contiguous(), dtype).view(x.size())
-        w = maybe_dequantize(self.weight, dtype).view((inner_dim,))
+        w = maybe_dequantize(weight, dtype).view((inner_dim,))
 
         # Compute RMSNorm backward pass
         dx, dw = rmsnorm_bwd(
