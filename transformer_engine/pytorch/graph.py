@@ -299,6 +299,8 @@ def _make_graphed_callables(
                     )
                     sample_kwargs_keys = tuple(
                         (k, v.shape, v.dtype, v.layout)
+                        if torch.is_tensor(v)
+                        else (k, type(v), v)
                         for k, v in sorted(sample_kwargs[per_callable_fwd_idx].items())
                     )
                     sample_keys = sample_args_keys + sample_kwargs_keys
@@ -387,9 +389,6 @@ def _make_graphed_callables(
         per_callable_module_params = [
             tuple(c.parameters()) if isinstance(c, torch.nn.Module) else () for c in callables
         ]
-        per_callable_static_input_surfaces = [
-            flatten_sample_args[i] + per_callable_module_params[i] for i in range(len(callables))
-        ]
     else:
         per_callable_module_params = []
         for m_chunk in range(num_model_chunks):
@@ -409,10 +408,14 @@ def _make_graphed_callables(
                 f"per_callable_module_params has {len(per_callable_module_params)} entries, "
                 f"but flatten_sample_args has {len(flatten_sample_args)} entries"
             )
-        per_callable_static_input_surfaces = [
-            flatten_sample_args[i] + per_callable_module_params[i]
-            for i in range(len(flatten_sample_args))
-        ]
+    per_callable_static_input_surfaces = [
+        flatten_sample_args[i] + per_callable_module_params[i]
+        for i in range(len(flatten_sample_args))
+    ]
+
+    def _requires_grad_tensor(arg: Any) -> bool:
+        """Return True only for tensor graph inputs that participate in autograd."""
+        return isinstance(arg, torch.Tensor) and arg.requires_grad
 
     fwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(flatten_sample_args))]
     bwd_graphs = [torch.cuda.CUDAGraph() for _ in range(len(flatten_sample_args))]
@@ -541,7 +544,7 @@ def _make_graphed_callables(
         """Run dgrad backward for one callable during warmup."""
         static_input_surface = per_callable_static_input_surfaces[func_idx]
 
-        inputs = tuple(i for i in static_input_surface if i.requires_grad)
+        inputs = tuple(i for i in static_input_surface if _requires_grad_tensor(i))
         outputs_requiring_grad = tuple(o for o in outputs if o is not None and o.requires_grad)
         grad_outputs = tuple(torch.empty_like(o) for o in outputs_requiring_grad)
 
@@ -577,11 +580,11 @@ def _make_graphed_callables(
         # from static_input_surface. This is to ensure that the backward hooks
         # registered to these params are not wrongly triggered.
         num_required_grad_sample_args = sum(
-            arg.requires_grad for arg in flatten_sample_args[func_idx]
+            _requires_grad_tensor(arg) for arg in flatten_sample_args[func_idx]
         )
         required_grad_input_idx = []
         for i, arg in enumerate(static_input_surface):
-            if arg.requires_grad:
+            if _requires_grad_tensor(arg):
                 required_grad_input_idx.append(i)
         module_params_with_grad = []
         for grad_inputs_idx, inputs_idx in enumerate(required_grad_input_idx):
@@ -861,7 +864,9 @@ def _make_graphed_callables(
                                         " value (grad_output must not be modified via hook return)"
                                     )
 
-                        inputs = tuple(i for i in static_input_surface if i.requires_grad)
+                        inputs = tuple(
+                            i for i in static_input_surface if _requires_grad_tensor(i)
+                        )
                         with _none_grad_context_wrapper(inputs), _graph_context_wrapper(
                             bwd_graph, pool=mempool
                         ):
@@ -1023,7 +1028,7 @@ def _make_graphed_callables(
                                 "(grad_output must not be modified via hook return)"
                             )
 
-                inputs = tuple(i for i in static_input_surface if i.requires_grad)
+                inputs = tuple(i for i in static_input_surface if _requires_grad_tensor(i))
                 with _none_grad_context_wrapper(inputs), _graph_context_wrapper(
                     bwd_graph, pool=mempool
                 ):
